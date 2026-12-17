@@ -118,7 +118,9 @@ android {
             buildConfigField("String", "umengChannel", "\"${System.getenv("UMENG_CHANNEL")}\"" ?: '"Stackbricks"')
         }
         debug {
-            signingConfig signingConfigs.chaoxingsignfaker
+            if (System.getenv("keystorePassword")) {
+                signingConfig signingConfigs.chaoxingsignfaker
+            }
             buildConfigField("String", "releaseDate", "\"${new Date().format('yyyy-MM-dd HH:mm:ss')}\"")
             buildConfigField("String", "umengChannel", "\"${System.getenv("UMENG_CHANNEL")}\"" ?: '"Stackbricks"')
         }
