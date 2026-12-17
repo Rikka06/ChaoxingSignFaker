@@ -176,6 +176,7 @@ import org.aquamarine5.brainspark.chaoxingsignfaker.components.FacePhotoControlC
 import org.aquamarine5.brainspark.chaoxingsignfaker.components.NewFeatureTipsCard
 import org.aquamarine5.brainspark.chaoxingsignfaker.components.QRCodeScanComponent
 import org.aquamarine5.brainspark.chaoxingsignfaker.components.RequireLoginAlertDialog
+import org.aquamarine5.brainspark.chaoxingsignfaker.components.SmsCodeInputRow
 import org.aquamarine5.brainspark.chaoxingsignfaker.components.SnackbarAlertDialog
 import org.aquamarine5.brainspark.chaoxingsignfaker.datastore.ChaoxingFaceRecognitionImage
 import org.aquamarine5.brainspark.chaoxingsignfaker.datastore.ChaoxingOtherUserSession
@@ -380,6 +381,7 @@ fun OtherUserScreen(
     val isQRCodeParsing = remember { mutableStateOf(false) }
     var importQRCodeOtherUserResult by remember { mutableStateOf<ImportOtherUserResult?>(null) }
     var isLocalSharedEntityReady by remember { mutableStateOf<Boolean?>(null) }
+    var isRequirePasswordDialogVisible by remember { mutableStateOf(false) }
     var qrcodeIllegalText by remember { mutableStateOf("") }
     var importSharedEntity by remember { mutableStateOf<ChaoxingOtherUserSharedEntity?>(null) }
     val facePhotos = remember { mutableStateListOf<ChaoxingFaceRecognitionImage>() }
@@ -486,12 +488,25 @@ fun OtherUserScreen(
     BackHandler(isQRCodeScanning) {
         isQRCodeScanning = false
     }
-    if (isLocalSharedEntityReady == false) {
-        RequireLoginAlertDialog(naviBack) {
-            importSharedEntity = it
+    if (isRequirePasswordDialogVisible) {
+        RequireLoginAlertDialog({ isRequirePasswordDialogVisible = false }) { entity ->
+            importSharedEntity = entity
             isLocalSharedEntityReady = true
+            isRequirePasswordDialogVisible = false
+            coroutineScope.launch(Dispatchers.IO) {
+                context.chaoxingDataStore.updateData { datastore ->
+                    if (datastore.loginSession.phoneNumber == entity.phoneNumber) {
+                        datastore.toBuilder().setLoginSession(
+                            datastore.loginSession.toBuilder()
+                                .setPassword(entity.encryptedPassword)
+                                .build()
+                        ).build()
+                    } else datastore
+                }
+            }
         }
-    } else if (isLocalSharedEntityReady == true) {
+    }
+    if (isLocalSharedEntityReady == true) {
         LaunchedEffect(importSharedEntity, attachFacePhotos, selectedSharedFaceObjectIds.toList()) {
             qrCode = runCatching {
                 ChaoxingOtherUserHelper.generateQRCode(
@@ -578,10 +593,12 @@ fun OtherUserScreen(
                 tint = MaterialTheme.colorScheme.primary
             )
         }, title = {
-            Text("通过账号密码的形式添加他人的用户数据")
+            Text("手动添加他人的用户数据")
         }, text = { dialogSnackbarHost ->
             var phoneNumber by remember { mutableStateOf("") }
             val passwordState = rememberTextFieldState()
+            var smsCode by remember { mutableStateOf("") }
+            var isSmsMode by remember { mutableStateOf(false) }
             Column {
                 CommonCardTip(
                     icon = R.drawable.ic_triangle_alert,
@@ -589,6 +606,30 @@ fun OtherUserScreen(
                     contentColor = Color.Black,
                     text = "在添加他人账号前请先取得对方同意。"
                 )
+                Spacer(modifier = Modifier.height(6.dp))
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SegmentedButton(
+                        selected = !isSmsMode,
+                        onClick = {
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            isSmsMode = false
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                    ) {
+                        Text("密码添加")
+                    }
+                    SegmentedButton(
+                        selected = isSmsMode,
+                        onClick = {
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            isSmsMode = true
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                    ) {
+                        Text("验证码添加")
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
                 OutlinedTextField(
                     value = phoneNumber,
                     onValueChange = { phoneNumber = it },
@@ -596,98 +637,107 @@ fun OtherUserScreen(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth()
                 )
-                var isPasswordVisible by remember { mutableStateOf(false) }
-                OutlinedSecureTextField(
-                    state = passwordState,
-                    label = { Text("密码") },
-                    textObfuscationMode = if (isPasswordVisible) {
-                        TextObfuscationMode.Visible
-                    } else {
-                        TextObfuscationMode.Hidden
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    modifier = Modifier.fillMaxWidth(),
-                    trailingIcon = {
-                        Row {
-                            IconButton(onClick = {
-                                val clip =
-                                    context.getSystemService(ClipboardManager::class.java)?.primaryClip
-                                val result = if (clip != null && clip.itemCount > 0) {
-                                    clip.getItemAt(0).text
-                                } else {
-                                    null
-                                }
-                                val previousResult = if (clip != null && clip.itemCount > 1) {
-                                    clip.getItemAt(1).text
-                                } else {
-                                    null
-                                }
-                                if (result.isNullOrEmpty()) {
-                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.Reject)
-                                    Toast.makeText(context, "读取剪切板失败", Toast.LENGTH_SHORT)
-                                        .show()
-                                } else {
-                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
-                                    val res1 = result.toString()
-                                    val res2 = previousResult?.toString()
-                                    val phoneRegex = Regex("^\\d{11}$")
-                                    val pwdRegex = Regex("^[A-Za-z0-9\\p{Punct}]+$")
-
-                                    if (res2 != null && phoneRegex.matches(res1) && pwdRegex.matches(
-                                            res2
-                                        )
-                                    ) {
-                                        phoneNumber = res1
-                                        passwordState.setTextAndPlaceCursorAtEnd(res2)
-                                    } else if (res2 != null && phoneRegex.matches(res2) && pwdRegex.matches(
-                                            res1
-                                        )
-                                    ) {
-                                        phoneNumber = res2
-                                        passwordState.setTextAndPlaceCursorAtEnd(res1)
+                if (isSmsMode) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    SmsCodeInputRow(
+                        phoneNumber = phoneNumber,
+                        smsCode = smsCode,
+                        onSmsCodeChange = { smsCode = it },
+                        snackbarHostState = dialogSnackbarHost
+                    )
+                } else {
+                    var isPasswordVisible by remember { mutableStateOf(false) }
+                    OutlinedSecureTextField(
+                        state = passwordState,
+                        label = { Text("密码") },
+                        textObfuscationMode = if (isPasswordVisible) {
+                            TextObfuscationMode.Visible
+                        } else {
+                            TextObfuscationMode.Hidden
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                        trailingIcon = {
+                            Row {
+                                IconButton(onClick = {
+                                    val clip =
+                                        context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                                    val result = if (clip != null && clip.itemCount > 0) {
+                                        clip.getItemAt(0).text
                                     } else {
-                                        passwordState.setTextAndPlaceCursorAtEnd(res1)
+                                        null
                                     }
-                                    isPasswordVisible = true
+                                    val previousResult = if (clip != null && clip.itemCount > 1) {
+                                        clip.getItemAt(1).text
+                                    } else {
+                                        null
+                                    }
+                                    if (result.isNullOrEmpty()) {
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.Reject)
+                                        Toast.makeText(context, "读取剪切板失败", Toast.LENGTH_SHORT)
+                                            .show()
+                                    } else {
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
+                                        val res1 = result.toString()
+                                        val res2 = previousResult?.toString()
+                                        val phoneRegex = Regex("^\\d{11}$")
+                                        val pwdRegex = Regex("^[A-Za-z0-9\\p{Punct}]+$")
+
+                                        if (res2 != null && phoneRegex.matches(res1) && pwdRegex.matches(
+                                                res2
+                                            )
+                                        ) {
+                                            phoneNumber = res1
+                                            passwordState.setTextAndPlaceCursorAtEnd(res2)
+                                        } else if (res2 != null && phoneRegex.matches(res2) && pwdRegex.matches(
+                                                res1
+                                            )
+                                        ) {
+                                            phoneNumber = res2
+                                            passwordState.setTextAndPlaceCursorAtEnd(res1)
+                                        } else {
+                                            passwordState.setTextAndPlaceCursorAtEnd(res1)
+                                        }
+                                        isPasswordVisible = true
+                                    }
+                                }) {
+                                    Icon(painterResource(R.drawable.ic_clipboard_copy), null)
                                 }
-                            }) {
-                                Icon(painterResource(R.drawable.ic_clipboard_copy), null)
-                            }
-                            IconButton(onClick = {
-                                isPasswordVisible = !isPasswordVisible
-                            }) {
-                                Icon(
-                                    if (isPasswordVisible) painterResource(R.drawable.ic_eye) else painterResource(
-                                        R.drawable.ic_eye_closed
-                                    ), null
-                                )
+                                IconButton(onClick = {
+                                    isPasswordVisible = !isPasswordVisible
+                                }) {
+                                    Icon(
+                                        if (isPasswordVisible) painterResource(R.drawable.ic_eye) else painterResource(
+                                            R.drawable.ic_eye_closed
+                                        ), null
+                                    )
+                                }
                             }
                         }
-                    }
-                )
+                    )
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 Button(onClick = {
                     coroutineScope.launch {
                         runCatching {
-                            ChaoxingHttpClient.checkSharedEntity(
-                                phoneNumber,
-                                passwordState.text.toString(),
-                                context
-                            )
-                        }.onFailure {
-                            it.snackbarReport(
-                                dialogSnackbarHost,
-                                coroutineScope,
-                                "检查登录失败",
-                                hapticFeedback
-                            )
-                        }.onSuccess { entity ->
-                            runCatching {
+                            if (isSmsMode) {
+                                ChaoxingOtherUserHelper.saveOtherUserWithSmsCode(
+                                    context,
+                                    phoneNumber,
+                                    smsCode
+                                )
+                            } else {
+                                val entity = ChaoxingHttpClient.checkSharedEntity(
+                                    phoneNumber,
+                                    passwordState.text.toString(),
+                                    context
+                                )
                                 ChaoxingOtherUserHelper.saveOtherUser(
                                     context,
                                     entity
                                 )
-                            }.onSuccess { result ->
+                            }
+                        }.onSuccess { result ->
                                 hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
                                 Toast.makeText(context, result.getResultTips(), Toast.LENGTH_SHORT)
                                     .show()
@@ -723,12 +773,10 @@ fun OtherUserScreen(
                                 failure.snackbarReport(
                                     dialogSnackbarHost,
                                     coroutineScope,
-                                    "保存用户失败",
+                                    "添加用户失败",
                                     hapticFeedback
                                 )
-                                isInputDialog = false
                             }
-                        }
                     }
                 }, modifier = Modifier.fillMaxWidth()) { Text("添加") }
             }
@@ -1423,10 +1471,39 @@ fun OtherUserScreen(
             )
         }, text = { dialogSnackbarHost ->
             Column {
-                Text("在最近一次的签到过程中检测到用户 ${otherUserSessions[repairSessionIndex!!].name} 的登录状态异常，重新登录后可修复此问题。")
+                val currentRepairSession = otherUserSessions[repairSessionIndex!!]
+                Text("在最近一次的签到过程中检测到用户 ${currentRepairSession.name} 的登录状态异常，重新登录后可修复此问题。")
                 val passwordState = rememberTextFieldState()
+                var smsCode by remember(repairSessionIndex) { mutableStateOf("") }
+                var isRepairSmsMode by remember(repairSessionIndex) {
+                    mutableStateOf(currentRepairSession.password.isEmpty())
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SegmentedButton(
+                        selected = !isRepairSmsMode,
+                        onClick = {
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            isRepairSmsMode = false
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                    ) {
+                        Text("密码登录")
+                    }
+                    SegmentedButton(
+                        selected = isRepairSmsMode,
+                        onClick = {
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            isRepairSmsMode = true
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                    ) {
+                        Text("验证码登录")
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
                 OutlinedTextField(
-                    value = otherUserSessions[repairSessionIndex!!].phoneNumber,
+                    value = currentRepairSession.phoneNumber,
                     onValueChange = { },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
@@ -1435,50 +1512,61 @@ fun OtherUserScreen(
                 )
                 var isPasswordVisible by remember { mutableStateOf(false) }
                 var errorMessage by remember { mutableStateOf("") }
-                OutlinedSecureTextField(
-                    state = passwordState,
-                    label = { Text("密码") },
-                    textObfuscationMode = if (isPasswordVisible) {
-                        TextObfuscationMode.Visible
-                    } else {
-                        TextObfuscationMode.Hidden
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    modifier = Modifier.fillMaxWidth(),
-                    trailingIcon = {
-                        Row {
-                            IconButton(onClick = {
-                                val clip =
-                                    context.getSystemService(ClipboardManager::class.java)?.primaryClip
-                                val result = if (clip != null && clip.itemCount > 0) {
-                                    clip.getItemAt(0).text
-                                } else {
-                                    null
+                if (isRepairSmsMode) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    SmsCodeInputRow(
+                        phoneNumber = currentRepairSession.phoneNumber,
+                        smsCode = smsCode,
+                        onSmsCodeChange = { smsCode = it },
+                        snackbarHostState = dialogSnackbarHost,
+                        onError = { errorMessage = it }
+                    )
+                } else {
+                    OutlinedSecureTextField(
+                        state = passwordState,
+                        label = { Text("密码") },
+                        textObfuscationMode = if (isPasswordVisible) {
+                            TextObfuscationMode.Visible
+                        } else {
+                            TextObfuscationMode.Hidden
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                        trailingIcon = {
+                            Row {
+                                IconButton(onClick = {
+                                    val clip =
+                                        context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                                    val result = if (clip != null && clip.itemCount > 0) {
+                                        clip.getItemAt(0).text
+                                    } else {
+                                        null
+                                    }
+                                    if (result.isNullOrEmpty()) {
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.Reject)
+                                        Toast.makeText(context, "读取剪切板失败", Toast.LENGTH_SHORT)
+                                            .show()
+                                    } else {
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
+                                        passwordState.setTextAndPlaceCursorAtEnd(result.toString())
+                                        isPasswordVisible = true
+                                    }
+                                }) {
+                                    Icon(painterResource(R.drawable.ic_clipboard_copy), null)
                                 }
-                                if (result.isNullOrEmpty()) {
-                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.Reject)
-                                    Toast.makeText(context, "读取剪切板失败", Toast.LENGTH_SHORT)
-                                        .show()
-                                } else {
-                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
-                                    passwordState.setTextAndPlaceCursorAtEnd(result.toString())
-                                    isPasswordVisible = true
+                                IconButton(onClick = {
+                                    isPasswordVisible = !isPasswordVisible
+                                }) {
+                                    Icon(
+                                        if (isPasswordVisible) painterResource(R.drawable.ic_eye) else painterResource(
+                                            R.drawable.ic_eye_closed
+                                        ), null
+                                    )
                                 }
-                            }) {
-                                Icon(painterResource(R.drawable.ic_clipboard_copy), null)
-                            }
-                            IconButton(onClick = {
-                                isPasswordVisible = !isPasswordVisible
-                            }) {
-                                Icon(
-                                    if (isPasswordVisible) painterResource(R.drawable.ic_eye) else painterResource(
-                                        R.drawable.ic_eye_closed
-                                    ), null
-                                )
                             }
                         }
-                    }
-                )
+                    )
+                }
                 if (errorMessage.isNotBlank())
                     Text(
                         errorMessage,
@@ -1491,11 +1579,19 @@ fun OtherUserScreen(
                         val sessionToRepair = otherUserSessions[sessionIndex]
                         val result = withContext(Dispatchers.IO) {
                             runCatching {
-                                ChaoxingOtherUserHelper.repairOtherUserSession(
-                                    context,
-                                    sessionToRepair,
-                                    passwordState.text.toString()
-                                )
+                                if (isRepairSmsMode) {
+                                    ChaoxingOtherUserHelper.repairOtherUserSessionWithSmsCode(
+                                        context,
+                                        sessionToRepair,
+                                        smsCode
+                                    )
+                                } else {
+                                    ChaoxingOtherUserHelper.repairOtherUserSession(
+                                        context,
+                                        sessionToRepair,
+                                        passwordState.text.toString()
+                                    )
+                                }
                             }
                         }
                         result.onSuccess { repairedSession ->
@@ -1722,6 +1818,7 @@ fun OtherUserScreen(
                     if (shareOtherUserQrCode != null) return@LaunchedEffect
                     val sessionIndex = selectedUserSettingDialogIndex ?: return@LaunchedEffect
                     val session = otherUserSessions.getOrNull(sessionIndex) ?: return@LaunchedEffect
+                    if (session.password.isEmpty()) return@LaunchedEffect
                     shareOtherUserQrCode = runCatching {
                         ChaoxingOtherUserHelper.generateQRCode(
                             context,
@@ -1983,7 +2080,16 @@ fun OtherUserScreen(
                                     isShareOtherUserExpanded = !isShareOtherUserExpanded
                                 }
                             ) {
-                                Column(
+                                val currentShareSession =
+                                    otherUserSessions.getOrNull(selectedUserSettingDialogIndex ?: -1)
+                                if (currentShareSession?.password.isNullOrEmpty()) {
+                                    Text(
+                                        "该代签账号通过验证码添加，未保存密码，暂不支持生成分享二维码。",
+                                        fontSize = 13.sp,
+                                        color = Color.Gray,
+                                        modifier = Modifier.padding(vertical = 8.dp)
+                                    )
+                                } else Column(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
@@ -2200,6 +2306,12 @@ fun OtherUserScreen(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Button(onClick = {
+                    if (isLocalSharedEntityReady != true) {
+                        hapticFeedback.performHapticFeedback(HapticFeedbackType.Reject)
+                        isURLSharedDialog = false
+                        isRequirePasswordDialogVisible = true
+                        return@Button
+                    }
                     coroutineScope.launch {
                         hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
                         context.startActivity(Intent.createChooser(Intent().apply {
@@ -2262,9 +2374,31 @@ fun OtherUserScreen(
                     .size(qrcodeSize + 18.dp, qrcodeSize + 18.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Crossfade(qrCode) { v ->
-                    if (v != null) {
-                        Image(bitmap = v.asImageBitmap(), contentDescription = "QR Code")
+                if (isLocalSharedEntityReady == false) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(16.dp)
+                    ) {
+                        Text(
+                            "当前账号通过验证码登录，未保存密码，暂无法生成分享二维码",
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                            color = Color.Gray
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FilledTonalButton(onClick = {
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            isRequirePasswordDialogVisible = true
+                        }) {
+                            Text("验证密码以开启分享")
+                        }
+                    }
+                } else {
+                    Crossfade(qrCode) { v ->
+                        if (v != null) {
+                            Image(bitmap = v.asImageBitmap(), contentDescription = "QR Code")
+                        }
                     }
                 }
             }
@@ -2796,7 +2930,7 @@ fun OtherUserScreen(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            "账密添加",
+                            "手动添加",
                             autoSize = TextAutoSize.StepBased(
                                 minFontSize = 8.sp,
                                 maxFontSize = 14.sp,

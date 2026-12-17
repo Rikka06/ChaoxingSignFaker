@@ -31,6 +31,7 @@ import org.aquamarine5.brainspark.chaoxingsignfaker.entity.ChaoxingOtherUserShar
 import org.aquamarine5.brainspark.chaoxingsignfaker.entity.ImportOtherUserResult
 import org.aquamarine5.brainspark.chaoxingsignfaker.utilities.ChaoxingParseDataException
 import org.aquamarine5.brainspark.chaoxingsignfaker.utilities.chaoxingDataStore
+import org.aquamarine5.brainspark.chaoxingsignfaker.utilities.checkPredictable
 
 object ChaoxingOtherUserHelper {
     class NotAvailableQRCodeException(message: String, throwable: Throwable? = null) :
@@ -104,6 +105,9 @@ object ChaoxingOtherUserHelper {
         withContext(Dispatchers.IO) {
             val dataStore = context.chaoxingDataStore.data.first()
             val sharedEntity = insertSharedEntity ?: getSharedUserEntity(dataStore)
+            checkPredictable(sharedEntity.encryptedPassword.isNotEmpty()) {
+                "当前账号通过验证码登录，未保存密码，暂不支持生成分享链接"
+            }
             val availableFaceObjectIds =
                 dataStore.faceRecognitionConfiguresMap[sharedEntity.phoneNumber]
                     ?.imagesList
@@ -212,7 +216,158 @@ object ChaoxingOtherUserHelper {
                 datastore.toBuilder().removeOtherUsers(index).addOtherUsers(index, newSession)
                     .build()
             }
+            ChaoxingHttpRequesterPool.invalidate(session.phoneNumber)
             return@withContext newSession
+        }
+
+    suspend fun repairOtherUserSessionWithSmsCode(
+        context: Context,
+        session: ChaoxingOtherUserSession,
+        smsCode: String
+    ): ChaoxingOtherUserSession =
+        withContext(Dispatchers.IO) {
+            val sessionForLogin = session.toBuilder()
+                .setUniqueId(
+                    ChaoxingDeviceInfoHelper.getOrRandomUniqueId(context, session.phoneNumber)
+                )
+                .setDeviceModel(
+                    ChaoxingDeviceInfoHelper.getOrRandomDeviceModel(context, session.phoneNumber)
+                ).build()
+            val sessionUserAgent = chaoxingClientInfo.resolveUserAgent(
+                sessionForLogin.uniqueId,
+                sessionForLogin.deviceModel
+            )
+            val tempOkHttpClient =
+                (ChaoxingHttpClient.instance?.okHttpClient ?: OkHttpClient()).newBuilder()
+                    .cookieJar(ChaoxingHttpCookieJar()).addInterceptor { chain ->
+                        chain.proceed(
+                            chain.request().newBuilder()
+                                .header("User-Agent", sessionUserAgent).build()
+                        )
+                    }.retryOnConnectionFailure(true).build()
+
+            ChaoxingHttpClient.loginWithSmsCode(
+                tempOkHttpClient,
+                sessionForLogin.phoneNumber,
+                smsCode,
+                context,
+                isSaveToDataStore = false
+            )
+            val newSession = sessionForLogin.toBuilder()
+                .setIsObsoleteSession(false)
+                .clearCookies().addAllCookies(
+                    tempOkHttpClient.cookieJar.loadForRequest(
+                        HttpUrl.Builder()
+                            .scheme("https")
+                            .host("chaoxing.com").build()
+                    ).map { cookie ->
+                        HttpCookie.newBuilder()
+                            .setValue(cookie.value)
+                            .setName(cookie.name)
+                            .setHost(cookie.domain).build()
+                    }
+                ).build()
+            context.chaoxingDataStore.updateData { datastore ->
+                val index =
+                    datastore.otherUsersList.indexOfFirst { it.phoneNumber == session.phoneNumber }
+                if (index == -1) return@updateData datastore
+                datastore.toBuilder().removeOtherUsers(index).addOtherUsers(index, newSession)
+                    .build()
+            }
+            ChaoxingHttpRequesterPool.invalidate(session.phoneNumber)
+            return@withContext newSession
+        }
+
+    suspend fun saveOtherUserWithSmsCode(
+        context: Context,
+        phoneNumber: String,
+        smsCode: String
+    ): ImportOtherUserResult =
+        withContext(Dispatchers.IO) {
+            val trimmedPhone = phoneNumber.trim()
+            val dataStore = context.chaoxingDataStore.data.first()
+            if (dataStore.loginSession.phoneNumber == trimmedPhone)
+                throw AlreadyExistedOtherUserException("自己不能添加自己！")
+            val existedSession = dataStore.otherUsersList
+                .firstOrNull { it.phoneNumber == trimmedPhone }
+            val sessionUniqueId = existedSession?.uniqueId?.takeIf { it.isNotEmpty() }
+                ?: ChaoxingDeviceInfoHelper.getOrRandomUniqueId(context, trimmedPhone)
+            val sessionDeviceModel = existedSession?.deviceModel?.takeIf { it.isNotEmpty() }
+                ?: ChaoxingDeviceInfoHelper.getOrRandomDeviceModel(context, trimmedPhone)
+            val sessionUserAgent = chaoxingClientInfo.resolveUserAgent(
+                sessionUniqueId,
+                sessionDeviceModel
+            )
+            val tempOkHttpClient =
+                (ChaoxingHttpClient.instance?.okHttpClient ?: OkHttpClient()).newBuilder()
+                    .cookieJar(ChaoxingHttpCookieJar()).addInterceptor { chain ->
+                        chain.proceed(
+                            chain.request().newBuilder()
+                                .header("User-Agent", sessionUserAgent).build()
+                        )
+                    }.retryOnConnectionFailure(true).build()
+
+            ChaoxingHttpClient.loginWithSmsCode(
+                tempOkHttpClient,
+                trimmedPhone,
+                smsCode,
+                context,
+                isSaveToDataStore = false
+            )
+            val (userEntity, puid) =
+                ChaoxingHttpClient.getInfoWithIdentity(
+                    tempOkHttpClient,
+                    context,
+                    trimmedPhone
+                )
+
+            val session = (existedSession?.toBuilder() ?: ChaoxingOtherUserSession.newBuilder())
+                .setName(userEntity.name)
+                .setPuid(puid)
+                .setPhoneNumber(trimmedPhone)
+                .setUniqueId(sessionUniqueId)
+                .setDeviceModel(sessionDeviceModel)
+                .setIsObsoleteSession(false)
+                .setIsDeviceCodeDuplicatedSignBefore(false)
+                .clearCookies()
+                .addAllCookies(
+                    tempOkHttpClient.cookieJar.loadForRequest(
+                        HttpUrl.Builder()
+                            .scheme("https")
+                            .host("chaoxing.com").build()
+                    ).map { cookie ->
+                        HttpCookie.newBuilder()
+                            .setValue(cookie.value)
+                            .setName(cookie.name)
+                            .setHost(cookie.domain).build()
+                    }
+                )
+                .build()
+
+            if (existedSession == null) {
+                context.chaoxingDataStore.updateData { datastore ->
+                    datastore.toBuilder().addOtherUsers(session).build()
+                }
+                ChaoxingHttpRequesterPool.invalidate(trimmedPhone)
+                return@withContext Triple(
+                    ChaoxingImportOtherUserResultStatus.SUCCESS,
+                    session.name,
+                    session,
+                )
+            }
+
+            context.chaoxingDataStore.updateData { datastore ->
+                val index =
+                    datastore.otherUsersList.indexOfFirst { it.phoneNumber == session.phoneNumber }
+                if (index == -1) return@updateData datastore
+                datastore.toBuilder().removeOtherUsers(index).addOtherUsers(index, session).build()
+            }
+            ChaoxingHttpRequesterPool.invalidate(trimmedPhone)
+            return@withContext Triple(
+                ChaoxingImportOtherUserResultStatus.EXISTED_BUT_UPDATE_PASSWORD,
+                session.name,
+                session,
+            )
         }
 
     suspend fun saveOtherUser(

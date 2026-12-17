@@ -32,6 +32,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -63,6 +66,7 @@ import org.aquamarine5.brainspark.chaoxingsignfaker.BuildConfig
 import org.aquamarine5.brainspark.chaoxingsignfaker.R
 import org.aquamarine5.brainspark.chaoxingsignfaker.api.ChaoxingHttpClient
 import org.aquamarine5.brainspark.chaoxingsignfaker.components.CustomizeClientCard
+import org.aquamarine5.brainspark.chaoxingsignfaker.components.SmsCodeInputRow
 import org.aquamarine5.brainspark.chaoxingsignfaker.ui.theme.FontGilroy
 import org.aquamarine5.brainspark.chaoxingsignfaker.utilities.LocalSnackbarHostState
 import org.aquamarine5.brainspark.chaoxingsignfaker.utilities.UMengHelper
@@ -88,6 +92,8 @@ fun LoginPage(
         mutableStateOf(destination.failureNetworkRedirectPhoneNumber ?: "")
     }
     val passwordState = rememberTextFieldState()
+    var smsCode by remember { mutableStateOf("") }
+    var isSmsLoginMode by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
     val hapticFeedback = LocalHapticFeedback.current
@@ -118,7 +124,30 @@ fun LoginPage(
             textAlign = TextAlign.Center,
             modifier = Modifier.align(Alignment.CenterHorizontally)
         )
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(16.dp))
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            SegmentedButton(
+                selected = !isSmsLoginMode,
+                onClick = {
+                    hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
+                    isSmsLoginMode = false
+                },
+                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+            ) {
+                Text("密码登录")
+            }
+            SegmentedButton(
+                selected = isSmsLoginMode,
+                onClick = {
+                    hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
+                    isSmsLoginMode = true
+                },
+                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+            ) {
+                Text("验证码登录")
+            }
+        }
+        Spacer(modifier = Modifier.height(12.dp))
         Text("输入手机号：")
         OutlinedTextField(
             value = phoneNumber,
@@ -129,41 +158,59 @@ fun LoginPage(
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(modifier = Modifier.height(8.dp))
-        Text("输入密码：")
-        var isPasswordVisible by remember { mutableStateOf(false) }
-        OutlinedSecureTextField(
-            state = passwordState,
-            textObfuscationMode = if (isPasswordVisible) {
-                TextObfuscationMode.Visible
-            } else {
-                TextObfuscationMode.Hidden
-            },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            modifier = Modifier.fillMaxWidth(),
-            trailingIcon = {
-                IconButton(onClick = {
-                    isPasswordVisible = !isPasswordVisible
-                }) {
-                    Icon(
-                        if (isPasswordVisible) painterResource(R.drawable.ic_eye) else painterResource(
-                            R.drawable.ic_eye_closed
-                        ), null
-                    )
+        if (isSmsLoginMode) {
+            Text("输入短信验证码：")
+            SmsCodeInputRow(
+                phoneNumber = phoneNumber,
+                smsCode = smsCode,
+                onSmsCodeChange = { smsCode = it },
+                snackbarHostState = snackbarHost
+            )
+        } else {
+            Text("输入密码：")
+            var isPasswordVisible by remember { mutableStateOf(false) }
+            OutlinedSecureTextField(
+                state = passwordState,
+                textObfuscationMode = if (isPasswordVisible) {
+                    TextObfuscationMode.Visible
+                } else {
+                    TextObfuscationMode.Hidden
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+                trailingIcon = {
+                    IconButton(onClick = {
+                        isPasswordVisible = !isPasswordVisible
+                    }) {
+                        Icon(
+                            if (isPasswordVisible) painterResource(R.drawable.ic_eye) else painterResource(
+                                R.drawable.ic_eye_closed
+                            ), null
+                        )
+                    }
                 }
-            }
-        )
+            )
+        }
         Spacer(modifier = Modifier.height(16.dp))
         Button(
             onClick = {
                 focusManager.clearFocus()
                 coroutineScope.launch {
                     runCatching {
-                        ChaoxingHttpClient.create(
-                            phoneNumber,
-                            passwordState.text.toString(),
-                            context
-                        )
-                        UMengHelper.onLoginEvent(context, phoneNumber)
+                        if (isSmsLoginMode) {
+                            ChaoxingHttpClient.createWithSmsCode(
+                                phoneNumber,
+                                smsCode,
+                                context
+                            )
+                        } else {
+                            ChaoxingHttpClient.create(
+                                phoneNumber,
+                                passwordState.text.toString(),
+                                context
+                            )
+                        }
+                        UMengHelper.onLoginEvent(context, phoneNumber.trim())
                     }.onFailure {
                         it.snackbarReport(
                             snackbarHost,

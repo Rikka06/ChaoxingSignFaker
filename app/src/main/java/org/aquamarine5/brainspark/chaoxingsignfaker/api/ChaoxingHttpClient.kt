@@ -155,9 +155,15 @@ class ChaoxingHttpClient internal constructor(
         }
 
         private const val TRANSFER_KEY = "u2oh6Vu^HWe4_AES"
+        private const val SMS_CAPTCHA_KEY = "jsDyctOCnay7uotq"
+        private const val SMS_LOGIN_AES_KEY = "z4ok6lu^oWp4_AES"
         private val URL_USER_INFO =
             "https://sso.chaoxing.com/apis/login/userLogin4Uname.do".toHttpUrl()
         private val URL_LOGIN = "https://passport2.chaoxing.com/fanyalogin".toHttpUrl()
+        private val URL_SEND_SMS_CAPTCHA =
+            "https://passport2-api.chaoxing.com/api/sendcaptcha".toHttpUrl()
+        private val URL_SMS_LOGIN =
+            "https://passport2-api.chaoxing.com/v11/loginregister?cx_xxt_passport=json".toHttpUrl()
 
         var instance: ChaoxingHttpClient? = null
 
@@ -208,6 +214,150 @@ class ChaoxingHttpClient internal constructor(
                 throw ChaoxingLoginException("密码不能为空")
             if (password.length !in 8..16)
                 throw ChaoxingLoginException("密码位数应该在8-16位")
+        }
+
+        private fun checkPhoneNumberIllegalThrowException(phoneNumber: String) {
+            val trimmed = phoneNumber.trim()
+            if (trimmed.isEmpty())
+                throw ChaoxingLoginException("手机号不能为空")
+            if (!Regex("^\d{11}$").matches(trimmed))
+                throw ChaoxingLoginException("请输入正确的11位手机号")
+        }
+
+        private fun checkSmsCodeIllegalThrowException(smsCode: String) {
+            if (smsCode.trim().isEmpty())
+                throw ChaoxingLoginException("验证码不能为空")
+        }
+
+        suspend fun sendSmsCaptcha(
+            phoneNumber: String,
+            context: Context,
+            countryCode: String = "86"
+        ): Unit = withContext(Dispatchers.IO) {
+            val trimmedPhone = phoneNumber.trim()
+            checkPhoneNumberIllegalThrowException(trimmedPhone)
+            val timestamp = System.currentTimeMillis().toString()
+            val enc = md5Hex(trimmedPhone + SMS_CAPTCHA_KEY + timestamp)
+            val sessionUniqueId = ChaoxingDeviceInfoHelper.getOrRandomUniqueId(context, trimmedPhone)
+            val sessionDeviceModel = ChaoxingDeviceInfoHelper.localDeviceModel()
+            val client = OkHttpClient.Builder()
+                .cookieJar(ChaoxingHttpCookieJar())
+                .retryOnConnectionFailure(true)
+                .addInterceptor { chain ->
+                    chain.proceed(
+                        chain.request().run {
+                            if (headers.none { it.first == "User-Agent" }) {
+                                newBuilder()
+                                    .header(
+                                        "User-Agent",
+                                        chaoxingClientInfo.resolveUserAgent(
+                                            sessionUniqueId,
+                                            sessionDeviceModel
+                                        )
+                                    )
+                                    .build()
+                            } else this
+                        }
+                    )
+                }
+                .build()
+            val request = Request.Builder()
+                .url(URL_SEND_SMS_CAPTCHA)
+                .post(
+                    FormBody.Builder()
+                        .add("to", trimmedPhone)
+                        .add("countrycode", countryCode)
+                        .add("time", timestamp)
+                        .add("enc", enc)
+                        .build()
+                )
+                .build()
+            client.newCall(request).execute().use { response ->
+                response.checkResponseThrowException()
+                val jsonResult = JSONObject.parseObject(response.body.string())
+                if (jsonResult.getBoolean("status") != true) {
+                    val message = jsonResult.getString("mes")?.takeIf { it.isNotEmpty() }
+                        ?: jsonResult.getString("msg")?.takeIf { it.isNotEmpty() }
+                        ?: jsonResult.getString("msg2")?.takeIf { it.isNotEmpty() }
+                        ?: "发送验证码失败"
+                    throw ChaoxingLoginException(message)
+                }
+            }
+        }
+
+        suspend fun createWithSmsCode(
+            phoneNumber: String,
+            smsCode: String,
+            context: Context,
+            countryCode: String = "86"
+        ): ChaoxingHttpClient = withContext(Dispatchers.IO) {
+            val trimmedPhone = phoneNumber.trim()
+            val trimmedCode = smsCode.trim()
+            checkPhoneNumberIllegalThrowException(trimmedPhone)
+            checkSmsCodeIllegalThrowException(trimmedCode)
+            val sessionUniqueId = ChaoxingDeviceInfoHelper.getOrRandomUniqueId(context, trimmedPhone)
+            val sessionDeviceModel = ChaoxingDeviceInfoHelper.localDeviceModel()
+            val cookieJar: CookieJar = ChaoxingHttpCookieJar()
+            val client = OkHttpClient.Builder()
+                .cookieJar(cookieJar)
+                .retryOnConnectionFailure(true)
+                .addInterceptor { chain ->
+                    chain.proceed(
+                        chain.request().run {
+                            if (headers.none { it.first == "User-Agent" }) {
+                                newBuilder()
+                                    .header(
+                                        "User-Agent",
+                                        chaoxingClientInfo.resolveUserAgent(
+                                            sessionUniqueId,
+                                            sessionDeviceModel
+                                        )
+                                    )
+                                    .build()
+                            } else this
+                        }
+                    )
+                }
+                .build()
+            loginWithSmsCode(
+                client,
+                trimmedPhone,
+                trimmedCode,
+                context,
+                uniqueId = sessionUniqueId,
+                countryCode = countryCode
+            )
+            val session = context.chaoxingDataStore.data.first().loginSession
+            val (userEntity, puid) = getInfoWithIdentity(client, context, trimmedPhone)
+            UMengHelper.profileSignIn(puid, userEntity.name, trimmedPhone)
+            val effectiveConfiguredFid = session.configuredFid.takeIf { configuredFid ->
+                session.hasConfiguredFid() && userEntity.fidList.any { it.first == configuredFid }
+            } ?: userEntity.fidList.first().first
+            if (!session.hasConfiguredFid() || session.configuredFid != effectiveConfiguredFid) {
+                context.chaoxingDataStore.updateData { dataStore ->
+                    dataStore.toBuilder().apply {
+                        setLoginSession(
+                            loginSession.toBuilder()
+                                .setConfiguredFid(effectiveConfiguredFid)
+                                .build()
+                        )
+                    }.build()
+                }
+            }
+            return@withContext ChaoxingHttpClient(
+                userEntity = userEntity,
+                name = userEntity.name,
+                puid = puid,
+                deviceCode = session.deviceCode.takeIf { it.isNotEmpty() }
+                    ?: ChaoxingDeviceInfoHelper.getCachedLocalMachineDeviceCode(context),
+                initialConfiguredFid = effectiveConfiguredFid,
+                okHttpClient = client,
+                sessionUniqueId = sessionUniqueId,
+                sessionDeviceModel = sessionDeviceModel,
+            ).apply {
+                instance = this
+                ChaoxingHttpRequesterPool.put(this)
+            }
         }
 
         suspend fun loadFromOtherUserSession(
@@ -481,6 +631,9 @@ class ChaoxingHttpClient internal constructor(
             context: Context,
             otherUserSession: ChaoxingOtherUserSession
         ) {
+            if (otherUserSession.password.isNullOrEmpty()) {
+                throw ChaoxingLoginException("该账号通过验证码登录，未保存密码，请重新验证登录")
+            }
             login(
                 client,
                 otherUserSession.phoneNumber,
@@ -660,6 +813,103 @@ class ChaoxingHttpClient internal constructor(
                     }
                 }
             }
+
+        suspend fun loginWithSmsCode(
+            client: OkHttpClient,
+            phoneNumber: String,
+            smsCode: String,
+            context: Context,
+            isSaveToDataStore: Boolean = true,
+            uniqueId: String? = null,
+            countryCode: String = "86"
+        ): Unit = withContext(Dispatchers.IO) {
+            val trimmedPhone = phoneNumber.trim()
+            val trimmedCode = smsCode.trim()
+            checkPhoneNumberIllegalThrowException(trimmedPhone)
+            checkSmsCodeIllegalThrowException(trimmedCode)
+            val loginInfo = encryptSmsLoginInfo(trimmedPhone, trimmedCode)
+            val request = Request.Builder()
+                .url(URL_SMS_LOGIN)
+                .post(
+                    FormBody.Builder()
+                        .add("logininfo", loginInfo)
+                        .add("countrycode", countryCode)
+                        .add("loginType", "2")
+                        .add("roleSelect", "true")
+                        .add("entype", "1")
+                        .build()
+                )
+                .build()
+            var redirectUrl: String? = null
+            client.newCall(request).execute().use { response ->
+                response.checkResponseThrowException()
+                val jsonResult = JSONObject.parseObject(response.body.string())
+                if (jsonResult.getBoolean("status") != true) {
+                    val message = jsonResult.getString("mes")?.takeIf { it.isNotEmpty() }
+                        ?: jsonResult.getString("msg2")?.takeIf { it.isNotEmpty() }
+                        ?: jsonResult.getString("msg")?.takeIf { it.isNotEmpty() }
+                        ?: "验证码登录失败"
+                    throw ChaoxingLoginException(message)
+                }
+                client.cookieJar.saveFromResponse(
+                    request.url,
+                    Cookie.parseAll(request.url, response.headers)
+                )
+                redirectUrl = jsonResult.getString("url")?.takeIf { it.isNotBlank() }
+            }
+            redirectUrl?.let { url ->
+                runCatching {
+                    client.newCall(Request.Builder().url(url).get().build()).execute().use { }
+                }.onFailure { throwable ->
+                    if (throwable is CancellationException) throw throwable
+                }
+            }
+            if (isSaveToDataStore) {
+                context.chaoxingDataStore.updateData {
+                    val isSamePhone = it.loginSession.phoneNumber == trimmedPhone
+                    it.toBuilder().setLoginSession(
+                        (if (isSamePhone)
+                            it.loginSession.toBuilder() else ChaoxingLoginSession.newBuilder())
+                            .clearCookies().addAllCookies(
+                                client.cookieJar.loadForRequest(
+                                    HttpUrl.Builder()
+                                        .scheme("https")
+                                        .host("chaoxing.com").build()
+                                ).map { cookie ->
+                                    HttpCookie.newBuilder()
+                                        .setValue(cookie.value)
+                                        .setName(cookie.name)
+                                        .setHost(cookie.domain).build()
+                                }
+                            )
+                            .setPhoneNumber(trimmedPhone)
+                            .apply {
+                                if (!isSamePhone) setPassword("")
+                                uniqueId?.let { id -> setUniqueId(id) }
+                            }
+                            .build()
+                    ).build()
+                }
+            }
+        }
+
+        private fun md5Hex(input: String): String {
+            return MessageDigest.getInstance("MD5")
+                .digest(input.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+        }
+
+        private fun encryptSmsLoginInfo(phoneNumber: String, smsCode: String): String {
+            val payload = JSONObject().apply {
+                put("uname", phoneNumber)
+                put("code", smsCode)
+            }.toJSONString()
+            val secretKey = SecretKeySpec(SMS_LOGIN_AES_KEY.toByteArray(Charsets.UTF_8), "AES")
+            val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            val encrypted = cipher.doFinal(payload.toByteArray(Charsets.UTF_8))
+            return Base64.getEncoder().encodeToString(encrypted)
+        }
 
         private fun encryptByAES(message: String, key: String = TRANSFER_KEY): String {
             val iv = IvParameterSpec(key.toByteArray(Charsets.UTF_8))

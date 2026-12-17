@@ -21,7 +21,9 @@ class ChaoxingHttpCookieJar : CookieJar {
 
     @Synchronized
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-        if (url.host.endsWith("chaoxing.com") && url.encodedPath == "/fanyalogin") {
+        if (url.host.endsWith("chaoxing.com") &&
+            (url.encodedPath == "/fanyalogin" || url.encodedPath == "/v11/loginregister")
+        ) {
             val identityCookies = cookies.filter { !it.hostOnly && it.domain == "chaoxing.com" }
             chaoxingCookieSession = identityCookies
             cookies.filter { it !in identityCookies }

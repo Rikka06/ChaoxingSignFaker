@@ -63,6 +63,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -225,10 +228,39 @@ fun OtherUserSelectorComponent(
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("重试") }
                     } else {
-                        Text("在最近一次的签到过程中检测到用户 ${signUserList[repairSessionIndex!!].name} 的登录状态异常，重新登录后可修复此问题。")
+                        val currentRepairSession = signUserList[repairSessionIndex!!]
+                        Text("在最近一次的签到过程中检测到用户 ${currentRepairSession.name} 的登录状态异常，重新登录后可修复此问题。")
                         val passwordState = rememberTextFieldState()
+                        var smsCode by remember(repairSessionIndex) { mutableStateOf("") }
+                        var isRepairSmsMode by remember(repairSessionIndex) {
+                            mutableStateOf(currentRepairSession.password.isEmpty())
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            SegmentedButton(
+                                selected = !isRepairSmsMode,
+                                onClick = {
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                    isRepairSmsMode = false
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                            ) {
+                                Text("密码登录")
+                            }
+                            SegmentedButton(
+                                selected = isRepairSmsMode,
+                                onClick = {
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                    isRepairSmsMode = true
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                            ) {
+                                Text("验证码登录")
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
                         OutlinedTextField(
-                            value = signUserList[repairSessionIndex!!].phoneNumber,
+                            value = currentRepairSession.phoneNumber,
                             onValueChange = { },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.fillMaxWidth(),
@@ -237,53 +269,64 @@ fun OtherUserSelectorComponent(
                         )
                         var isPasswordVisible by remember { mutableStateOf(false) }
                         var errorMessage by remember { mutableStateOf("") }
-                        OutlinedSecureTextField(
-                            state = passwordState,
-                            label = { Text("密码") },
-                            textObfuscationMode = if (isPasswordVisible) {
-                                TextObfuscationMode.Visible
-                            } else {
-                                TextObfuscationMode.Hidden
-                            },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            modifier = Modifier.fillMaxWidth(),
-                            trailingIcon = {
-                                Row {
-                                    IconButton(onClick = {
-                                        val clip =
-                                            context.getSystemService(ClipboardManager::class.java)?.primaryClip
-                                        val result = if (clip != null && clip.itemCount > 0) {
-                                            clip.getItemAt(0).text
-                                        } else {
-                                            null
+                        if (isRepairSmsMode) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            SmsCodeInputRow(
+                                phoneNumber = currentRepairSession.phoneNumber,
+                                smsCode = smsCode,
+                                onSmsCodeChange = { smsCode = it },
+                                snackbarHostState = dialogSnackbarHost,
+                                onError = { errorMessage = it }
+                            )
+                        } else {
+                            OutlinedSecureTextField(
+                                state = passwordState,
+                                label = { Text("密码") },
+                                textObfuscationMode = if (isPasswordVisible) {
+                                    TextObfuscationMode.Visible
+                                } else {
+                                    TextObfuscationMode.Hidden
+                                },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                modifier = Modifier.fillMaxWidth(),
+                                trailingIcon = {
+                                    Row {
+                                        IconButton(onClick = {
+                                            val clip =
+                                                context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                                            val result = if (clip != null && clip.itemCount > 0) {
+                                                clip.getItemAt(0).text
+                                            } else {
+                                                null
+                                            }
+                                            if (result.isNullOrEmpty()) {
+                                                hapticFeedback.performHapticFeedback(HapticFeedbackType.Reject)
+                                                Toast.makeText(
+                                                    context,
+                                                    "读取剪切板失败",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            } else {
+                                                hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
+                                                passwordState.setTextAndPlaceCursorAtEnd(result.toString())
+                                                isPasswordVisible = true
+                                            }
+                                        }) {
+                                            Icon(painterResource(R.drawable.ic_clipboard_copy), null)
                                         }
-                                        if (result.isNullOrEmpty()) {
-                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.Reject)
-                                            Toast.makeText(
-                                                context,
-                                                "读取剪切板失败",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        } else {
-                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.Confirm)
-                                            passwordState.setTextAndPlaceCursorAtEnd(result.toString())
-                                            isPasswordVisible = true
+                                        IconButton(onClick = {
+                                            isPasswordVisible = !isPasswordVisible
+                                        }) {
+                                            Icon(
+                                                if (isPasswordVisible) painterResource(R.drawable.ic_eye) else painterResource(
+                                                    R.drawable.ic_eye_closed
+                                                ), null
+                                            )
                                         }
-                                    }) {
-                                        Icon(painterResource(R.drawable.ic_clipboard_copy), null)
-                                    }
-                                    IconButton(onClick = {
-                                        isPasswordVisible = !isPasswordVisible
-                                    }) {
-                                        Icon(
-                                            if (isPasswordVisible) painterResource(R.drawable.ic_eye) else painterResource(
-                                                R.drawable.ic_eye_closed
-                                            ), null
-                                        )
                                     }
                                 }
-                            }
-                        )
+                            )
+                        }
                         if (errorMessage.isNotBlank())
                             Text(
                                 errorMessage,
@@ -296,11 +339,19 @@ fun OtherUserSelectorComponent(
                                 val sessionToRepair = signUserList[sessionIndex]
                                 withContext(Dispatchers.IO) {
                                     runCatching {
-                                        ChaoxingOtherUserHelper.repairOtherUserSession(
-                                            context,
-                                            sessionToRepair,
-                                            passwordState.text.toString()
-                                        )
+                                        if (isRepairSmsMode) {
+                                            ChaoxingOtherUserHelper.repairOtherUserSessionWithSmsCode(
+                                                context,
+                                                sessionToRepair,
+                                                smsCode
+                                            )
+                                        } else {
+                                            ChaoxingOtherUserHelper.repairOtherUserSession(
+                                                context,
+                                                sessionToRepair,
+                                                passwordState.text.toString()
+                                            )
+                                        }
                                     }
                                 }.onSuccess { repairedSession ->
                                     signUserList[sessionIndex] = repairedSession
