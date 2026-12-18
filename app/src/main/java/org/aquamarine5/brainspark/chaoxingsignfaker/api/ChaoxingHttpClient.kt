@@ -220,7 +220,7 @@ class ChaoxingHttpClient internal constructor(
             val trimmed = phoneNumber.trim()
             if (trimmed.isEmpty())
                 throw ChaoxingLoginException("手机号不能为空")
-            if (!Regex("^\d{11}$").matches(trimmed))
+            if (!Regex("^\\d{11}$").matches(trimmed))
                 throw ChaoxingLoginException("请输入正确的11位手机号")
         }
 
